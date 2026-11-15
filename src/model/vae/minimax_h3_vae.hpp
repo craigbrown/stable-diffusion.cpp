@@ -857,12 +857,16 @@ namespace MiniMaxH3VAE {
                 return encoded;
             }
 
-            int64_t pad = (-input.shape()[2]) % 17;
-            if (pad < 0) {
-                pad += 17;
-            }
-            if (pad > 0) {
-                input = sd::pad_video_tensor(input, input.shape()[2] + pad);
+            // The encoder is causal, so the two latents kept from a five-frame tail do not need the padding frames.
+            const bool padded = input.shape()[2] % 17 != 5;
+            if (padded) {
+                int64_t pad = (-input.shape()[2]) % 17;
+                if (pad < 0) {
+                    pad += 17;
+                }
+                if (pad > 0) {
+                    input = sd::pad_video_tensor(input, input.shape()[2] + pad);
+                }
             }
             auto plan   = make_vae_temporal_tile_plan(input.shape()[2], {17, 0});
             auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
@@ -875,7 +879,7 @@ namespace MiniMaxH3VAE {
             if (result.empty()) {
                 return {};
             }
-            if (result.shape()[2] > 3) {
+            if (padded && result.shape()[2] > 3) {
                 result = sd::ops::slice(result, 2, 0, result.shape()[2] - 3);
             }
             return result;
