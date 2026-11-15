@@ -142,7 +142,8 @@ namespace sd::dgl::models::component_builders {
                 return std::make_shared<MiniMaxH3VAE::MiniMaxH3VideoVAERunner>(ctx.backends.runtime_backend(SDBackendModule::VAE),
                                                                                tensor_storage_map,
                                                                                "first_stage_model",
-                                                                               weight_manager);
+                                                                               weight_manager,
+                                                                               ctx.params.model_args.c_str());
             } else if (find_model_traits(vae_version)->vae_kind == ModelVAEKind::MAGE) {
                 return std::make_shared<MageVAE::MageVAERunner>(ctx.backends.runtime_backend(SDBackendModule::VAE),
                                                                 tensor_storage_map,

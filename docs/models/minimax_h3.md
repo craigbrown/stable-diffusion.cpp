@@ -580,3 +580,11 @@ They already include video flow shift 12, so keep the default flow shift.
   its shift of 3, so the regular samplers can operate on the packed AV latent.
   CLI and C API translation keep this mapping consistent when `--flow-shift`
   is overridden, including hires refinement.
+- On Metal, encoding keyframes and reference images or videos with the original
+  MiniMax-H3 VAE is slow because Metal has no `im2col_3d` and falls back to
+  direct 3D convolution. Pass `--model-args minimax_h3_vae_conv2d=true` to run
+  each encoder 3D convolution as 2D convolutions over temporal windows packed
+  into channels instead. This is several times faster. Activations are rounded
+  to FP16 as in the im2col path of other backends, so results can differ
+  slightly from the default. The option has no effect on other backends or on
+  decoding.
