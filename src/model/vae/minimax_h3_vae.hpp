@@ -71,6 +71,7 @@ namespace MiniMaxH3VAE {
 
     struct CausalConv3d : public Conv3d {
         std::tuple<int, int, int> temporal_padding;
+        bool packed_conv2d = false;
 
         CausalConv3d(int64_t in_channels,
                      int64_t out_channels,
@@ -122,7 +123,50 @@ namespace MiniMaxH3VAE {
                                      0,
                                      0);
             }
+            if (use_packed_conv2d(ctx, x)) {
+                return forward_packed_conv2d(ctx, x);
+            }
             return Conv3d::forward(ctx, x);
+        }
+
+    private:
+        // Metal has no im2col_3d, so ggml_ext_conv_3d falls back to its per-element direct kernel.
+        bool use_packed_conv2d(const GGMLRunnerContext* ctx, const ggml_tensor* x) const {
+            return packed_conv2d && sd_backend_is(ctx->backend, "MTL") &&
+                   x->type == GGML_TYPE_F32 && x->ne[3] == in_channels &&
+                   std::get<0>(dilation) == 1 && x->ne[2] >= std::get<0>(kernel_size);
+        }
+
+        // x is [W, H, T, IC] with causal padding applied. Each output frame is a 2D convolution over
+        // its temporal window packed into channels; channel order k + KT * c matches the weight layout.
+        ggml_tensor* forward_packed_conv2d(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            ggml_tensor* w = params["weight"];
+            ggml_tensor* b = bias ? params["bias"] : nullptr;
+            if (ctx->weight_adapter) {
+                w = ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight");
+                if (w->type != GGML_TYPE_F16) {
+                    w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F16);
+                }
+                if (b != nullptr) {
+                    b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
+                }
+            }
+            const int64_t kernel_t = std::get<0>(kernel_size);
+            const int64_t stride_t = std::get<0>(stride);
+            const int64_t frames   = (x->ne[2] - kernel_t) / stride_t + 1;
+            auto packed_weight     = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], kernel_t * in_channels, out_channels);
+
+            std::vector<ggml_tensor*> outputs;
+            outputs.reserve(frames);
+            for (int64_t frame = 0; frame < frames; ++frame) {
+                auto window = ggml_ext_slice(ctx, x, 2, frame * stride_t, frame * stride_t + kernel_t);
+                window      = ggml_reshape_4d(ctx->ggml_ctx, window, x->ne[0], x->ne[1], kernel_t * in_channels, 1);
+                auto output = ggml_ext_conv_2d(ctx, window, packed_weight, b,
+                                               std::get<2>(stride), std::get<1>(stride), 0, 0,
+                                               std::get<2>(dilation), std::get<1>(dilation));
+                outputs.push_back(ggml_reshape_4d(ctx->ggml_ctx, output, output->ne[0], output->ne[1], 1, out_channels));
+            }
+            return ggml_ext_vec_concat(ctx, outputs, 2);
         }
     };
 
@@ -654,7 +698,8 @@ namespace MiniMaxH3VAE {
         MiniMaxH3VideoVAERunner(ggml_backend_t backend,
                                 const String2TensorStorage& tensor_storage_map,
                                 const std::string& prefix                           = "first_stage_model",
-                                std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+                                std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                                const char* model_args                              = nullptr)
             : VAE(VERSION_MINIMAX_H3, backend, prefix, weight_manager),
               config(MiniMaxH3VAEConfig::detect_from_weights(tensor_storage_map, prefix)),
               model(config),
@@ -674,7 +719,25 @@ namespace MiniMaxH3VAE {
                            0.799680948257446f, 0.449889004230499f, 0.719739973545075f, 0.693629324436188f,
                            2.961095094680786f, 2.769419908523560f, 3.049618482589722f, 2.108805418014527f,
                            3.276226282119751f, 3.162735700607300f, 2.281681299209595f, 2.612784385681153f}) {
-            scale_input = false;
+            scale_input        = false;
+            bool packed_conv2d = false;
+            for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
+                if (key == "minimax_h3_vae_conv2d" && !parse_strict_bool(value, packed_conv2d)) {
+                    LOG_WARN("ignoring invalid MiniMax-H3 model arg '%s=%s': expected a boolean", key.c_str(), value.c_str());
+                }
+            }
+            if (packed_conv2d && !sd_backend_is(backend, "MTL")) {
+                LOG_WARN("MiniMax-H3 model arg 'minimax_h3_vae_conv2d' only applies to the Metal backend");
+            } else if (packed_conv2d) {
+                std::vector<GGMLBlock*> blocks;
+                model.get_all_blocks(blocks);
+                for (auto block : blocks) {
+                    if (auto conv = dynamic_cast<CausalConv3d*>(block)) {
+                        conv->packed_conv2d = true;
+                    }
+                }
+                LOG_INFO("MiniMax-H3 VAE encoder uses packed 2D convolution");
+            }
             model.init(params_ctx, tensor_storage_map, prefix);
         }
 
