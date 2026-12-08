@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <cstdarg>
@@ -34,6 +35,11 @@
 #include "zip.h"
 
 #include "name_conversion.h"
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 /*================================================= Preprocess ==================================================*/
 
@@ -1245,6 +1251,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         for (int i = 0; i < n_threads; ++i) {
             workers.emplace_back([&, file_path, is_zip]() {
                 std::ifstream file;
+                int fd     = -1;
                 zip_t* zip = nullptr;
                 if (is_zip) {
                     zip = zip_open(file_path.c_str(), 0, 'r');
@@ -1254,12 +1261,28 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         return;
                     }
                 } else if (!mmapped) {
+#if !defined(_WIN32)
+                    // std::ifstream reads through a small buffer, a few kilobytes per system call, which limits
+                    // loading to about 1 GB/s however fast the disk is. pread fills each tensor directly.
+                    fd = open(file_path.c_str(), O_RDONLY);
+                    if (fd < 0) {
+                        LOG_ERROR("failed to open '%s'", file_path.c_str());
+                        failed = true;
+                        return;
+                    }
+#if defined(__APPLE__)
+                    // Weights are read once into their own buffers, so keeping a second copy in the page cache
+                    // only costs memory
+                    fcntl(fd, F_NOCACHE, 1);
+#endif
+#else
                     file.open(std::filesystem::u8path(file_path), std::ios::binary);
                     if (!file.is_open()) {
                         LOG_ERROR("failed to open '%s'", file_path.c_str());
                         failed = true;
                         return;
                     }
+#endif
                 }
 
                 std::vector<uint8_t> read_buffer;
@@ -1347,6 +1370,23 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
                                 return false;
                             }
+                        } else if (fd >= 0) {
+#if !defined(_WIN32)
+                            size_t done = 0;
+                            while (done < n) {
+                                // One pread can return at most INT_MAX bytes
+                                size_t want   = std::min(n - done, static_cast<size_t>(256) << 20);
+                                ssize_t count = pread(fd, buf + done, want, static_cast<off_t>(tensor_storage.offset + done));
+                                if (count < 0 && errno == EINTR) {
+                                    continue;
+                                }
+                                if (count <= 0) {
+                                    LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                    return false;
+                                }
+                                done += static_cast<size_t>(count);
+                            }
+#endif
                         } else {
                             file.seekg(tensor_storage.offset);
                             file.read(buf, n);
@@ -1446,6 +1486,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                 if (zip != nullptr) {
                     zip_close(zip);
                 }
+#if !defined(_WIN32)
+                if (fd >= 0) {
+                    close(fd);
+                }
+#endif
             });
         }
 
