@@ -98,6 +98,8 @@ struct GGMLRunnerContext {
     std::map<std::pair<ggml_tensor*, int>, ggml_tensor*> int8_convrot_cache;
     // Attention mask -> its F16 copy and block classes for the quantized attention kernels.
     std::map<std::pair<ggml_tensor*, int>, std::pair<ggml_tensor*, ggml_tensor*>> sage_mask_cache;
+    // scaled inputs of linear layers, shared by a weight and its adapters
+    std::map<std::pair<ggml_tensor*, float>, ggml_tensor*> linear_input_scale_cache;
 
     void capture_tensor(const std::string& name, ggml_tensor* tensor) {
         if (debug_tensors == nullptr || tensor == nullptr) {

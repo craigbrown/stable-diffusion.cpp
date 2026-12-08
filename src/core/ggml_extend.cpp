@@ -213,7 +213,12 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
     auto ctx = runner_ctx->ggml_ctx;
     w        = ggml_ext_prepare_linear_weight(runner_ctx, w, x, force_prec_f32);
     if (scale != 1.f) {
-        x = ggml_ext_scale(runner_ctx, x, scale);
+        // a weight and its adapters read the same scaled input
+        auto& scaled = runner_ctx->linear_input_scale_cache[{x, scale}];
+        if (scaled == nullptr) {
+            scaled = ggml_ext_scale(runner_ctx, x, scale);
+        }
+        x = scaled;
     }
     const auto mul_mat = [&](ggml_tensor* input) {
 #ifndef SD_USE_UPSTREAM_GGML

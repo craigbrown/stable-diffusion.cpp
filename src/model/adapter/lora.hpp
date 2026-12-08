@@ -2,6 +2,7 @@
 #define __SD_MODEL_ADAPTER_LORA_HPP__
 
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
@@ -963,7 +964,8 @@ struct LoraModel : public GGMLRunner {
 #else
             const bool fuse_scale = false;
 #endif
-            auto curr_out_diff = ggml_ext_scale(runner_ctx, lx, scale_value, !fuse_scale);
+            // scaling by 1 would read and write the whole output for nothing
+            auto curr_out_diff = scale_value == 1.0f && !fuse_scale ? lx : ggml_ext_scale(runner_ctx, lx, scale_value, !fuse_scale);
             if (out_diff == nullptr) {
                 out_diff = curr_out_diff;
             } else {
@@ -1165,12 +1167,23 @@ struct MultiLoraAdapter : public WeightAdapter {
 protected:
     std::vector<std::shared_ptr<LoraModel>> lora_models;
 
-    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_tensor* output, ggml_tensor* diff) {
-        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&
-            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {
-            return ggml_add(ctx, output, diff);
+    // out + out_diff. When both were scaled by the same power of two, the unscaled results are added and the sum is
+    // scaled once. Short of overflow or underflow that gives the same values, and it saves a pass over the output.
+    static ggml_tensor* add_out_diff(GGMLRunnerContext* runner_ctx, ggml_tensor* out, ggml_tensor* out_diff) {
+        auto ctx           = runner_ctx->ggml_ctx;
+        auto scale_of      = [](const ggml_tensor* t) { float v[2]; std::memcpy(v, t->op_params, sizeof(v)); return std::make_pair(v[0], v[1]); };
+        auto is_power_of_2 = [](float v) { int e; return v > 0.f && std::frexp(v, &e) == 0.5f; };
+        if (out->op == GGML_OP_SCALE && out_diff->op == GGML_OP_SCALE && !out->view_src && !out_diff->view_src &&
+            scale_of(out) == scale_of(out_diff) && scale_of(out).second == 0.f && is_power_of_2(scale_of(out).first) &&
+            ggml_are_same_shape(out->src[0], out_diff->src[0])) {
+            auto sum = ggml_add_inplace(ctx, out->src[0], out_diff->src[0]);
+            return ggml_ext_scale(runner_ctx, sum, scale_of(out).first);
         }
-        return ggml_add_inplace(ctx, output, diff);
+        if (out_diff->op == GGML_OP_SCALE && !out_diff->view_src && out_diff->src[0]->op == GGML_OP_MUL_MAT &&
+            out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_are_same_shape(out, out_diff)) {
+            return ggml_add(ctx, out, out_diff);
+        }
+        return ggml_add_inplace(ctx, out, out_diff);
     }
 
 public:
@@ -1238,7 +1251,7 @@ public:
             if (out_diff == nullptr) {
                 continue;
             }
-            out = add_out_diff(ctx, out, out_diff);
+            out = add_out_diff(runner_ctx, out, out_diff);
         }
         return out;
     }
@@ -1275,7 +1288,7 @@ public:
 
             ggml_tensor* out_diff = lora_model->get_out_diff(runner_ctx, x, w, forward_params, prefix + "weight");
             if (out_diff != nullptr) {
-                output = add_out_diff(ctx, output, out_diff);
+                output = add_out_diff(runner_ctx, output, out_diff);
             }
         }
         return output;
