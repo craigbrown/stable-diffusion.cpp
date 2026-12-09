@@ -151,6 +151,27 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               bool circular_y = false,
                               float scale     = 1.f);
 
+// Computes a 3D convolution of one clip as a single batched 2D convolution: each output frame's temporal window is
+// packed into channels, and the frames form the batch. Backends without im2col_3d, such as Metal, otherwise fall
+// back to a much slower direct kernel. Needs a temporal stride and dilation of 1. Activations are rounded to FP16,
+// as in the im2col path.
+// w: [KW, KH, KT, IC * OC]
+// x: [W, H, T, IC]
+// b: [OC,]
+// result: [OW, OH, OT, OC]
+ggml_tensor* ggml_ext_conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
+                                    ggml_tensor* x,
+                                    ggml_tensor* w,
+                                    ggml_tensor* b,
+                                    int64_t IC,
+                                    int s0 = 1,
+                                    int s1 = 1,
+                                    int p0 = 0,
+                                    int p1 = 0,
+                                    int p2 = 0,
+                                    int d0 = 1,
+                                    int d1 = 1);
+
 // w: [OC，IC, KD, 1 * 1]
 // x: [N, IC, IH, IW]
 // b: [OC,]

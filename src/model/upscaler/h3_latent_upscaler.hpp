@@ -153,6 +153,34 @@ namespace H3VUpsampler {
         }
     };
 
+    // Metal has no im2col_3d, so Conv3d falls back there to a direct kernel that takes minutes for one clip.
+    // Running each convolution as one batched 2D convolution takes seconds.
+    class H3Conv3d : public Conv3d {
+    public:
+        using Conv3d::Conv3d;
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            if (!sd_backend_is(ctx->backend, "MTL") || x->ne[3] != in_channels || x->type != GGML_TYPE_F32) {
+                return Conv3d::forward(ctx, x);
+            }
+            ggml_tensor* w = params["weight"];
+            ggml_tensor* b = bias ? params["bias"] : nullptr;
+            if (ctx->weight_adapter) {
+                w = ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight");
+                if (w->type != GGML_TYPE_F16) {
+                    w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F16);
+                }
+                if (b != nullptr) {
+                    b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
+                }
+            }
+            return ggml_ext_conv_3d_as_2d(ctx, x, w, b, in_channels,
+                                          std::get<2>(stride), std::get<1>(stride),
+                                          std::get<2>(padding), std::get<1>(padding), std::get<0>(padding),
+                                          std::get<2>(dilation), std::get<1>(dilation));
+        }
+    };
+
     class H3ResBlock : public GGMLBlock {
     protected:
         int64_t channels;
@@ -162,11 +190,11 @@ namespace H3VUpsampler {
                          const String2TensorStorage& tensor_storage_map,
                          const std::string prefix) override {
             auto make_conv = [&](const std::string& name) {
-                blocks[name] = std::shared_ptr<GGMLBlock>(new Conv3d(channels,
-                                                                     channels,
-                                                                     {3, 3, 3},
-                                                                     {1, 1, 1},
-                                                                     {1, 1, 1}));
+                blocks[name] = std::shared_ptr<GGMLBlock>(new H3Conv3d(channels,
+                                                                       channels,
+                                                                       {3, 3, 3},
+                                                                       {1, 1, 1},
+                                                                       {1, 1, 1}));
             };
             make_conv("in_layers.2");
             make_conv("out_layers.2");
@@ -286,11 +314,11 @@ namespace H3VUpsampler {
                          const String2TensorStorage& tensor_storage_map,
                          const std::string prefix) override {
             blocks["dwconv"] = std::shared_ptr<GGMLBlock>(new H3TemporalDWConv3d(channels, temporal_kernel));
-            blocks["pwconv"] = std::shared_ptr<GGMLBlock>(new Conv3d(channels,
-                                                                     channels,
-                                                                     {1, 1, 1},
-                                                                     {1, 1, 1},
-                                                                     {0, 0, 0}));
+            blocks["pwconv"] = std::shared_ptr<GGMLBlock>(new H3Conv3d(channels,
+                                                                       channels,
+                                                                       {1, 1, 1},
+                                                                       {1, 1, 1},
+                                                                       {0, 0, 0}));
             blocks["norm"]   = std::shared_ptr<GGMLBlock>(new LTXVUpsampler::VideoGroupNorm(32, channels));
         }
 
@@ -358,17 +386,17 @@ namespace H3VUpsampler {
                 blocks["out_blocks." + std::to_string(idx)] = std::shared_ptr<GGMLBlock>(new H3TemporalConv(config.mid_channels,
                                                                                                             config.temporal_kernel));
             }
-            blocks["conv_in"]  = std::shared_ptr<GGMLBlock>(new Conv3d(config.in_channels,
-                                                                       config.mid_channels,
-                                                                       {3, 3, 3},
-                                                                       {1, 1, 1},
-                                                                       {1, 1, 1}));
+            blocks["conv_in"]  = std::shared_ptr<GGMLBlock>(new H3Conv3d(config.in_channels,
+                                                                         config.mid_channels,
+                                                                         {3, 3, 3},
+                                                                         {1, 1, 1},
+                                                                         {1, 1, 1}));
             blocks["norm_out"] = std::shared_ptr<GGMLBlock>(new LTXVUpsampler::VideoGroupNorm(32, config.mid_channels));
-            blocks["conv_out"] = std::shared_ptr<GGMLBlock>(new Conv3d(config.mid_channels,
-                                                                       config.in_channels,
-                                                                       {3, 3, 3},
-                                                                       {1, 1, 1},
-                                                                       {1, 1, 1}));
+            blocks["conv_out"] = std::shared_ptr<GGMLBlock>(new H3Conv3d(config.mid_channels,
+                                                                         config.in_channels,
+                                                                         {3, 3, 3},
+                                                                         {1, 1, 1},
+                                                                         {1, 1, 1}));
             blocks["embed"]    = std::shared_ptr<GGMLBlock>(new H3Embed(config.embed_dim));
         }
 

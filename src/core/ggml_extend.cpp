@@ -575,6 +575,50 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     return x;
 }
 
+ggml_tensor* ggml_ext_conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
+                                    ggml_tensor* x,
+                                    ggml_tensor* w,
+                                    ggml_tensor* b,
+                                    int64_t IC,
+                                    int s0,
+                                    int s1,
+                                    int p0,
+                                    int p1,
+                                    int p2,
+                                    int d0,
+                                    int d1) {
+    auto ctx = runner_ctx->ggml_ctx;
+    GGML_ASSERT(x->ne[3] == IC);
+    const int64_t KT = w->ne[2];
+    const int64_t OC = w->ne[3] / IC;
+    if (p2 > 0) {
+        x = ggml_ext_pad_ext(runner_ctx, x, 0, 0, 0, 0, p2, p2, 0, 0);
+    }
+    const int64_t W = x->ne[0];
+    const int64_t H = x->ne[1];
+    const int64_t T = x->ne[2] - KT + 1;
+    GGML_ASSERT(T > 0);
+
+    // Pack each frame's temporal window into channels, in the weight's order k + KT * c: [W, H, KT * IC, T]
+    ggml_tensor* packed = nullptr;
+    if (KT == 1) {
+        packed = ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));
+    } else {
+        std::vector<ggml_tensor*> taps;
+        taps.reserve(KT);
+        for (int64_t k = 0; k < KT; ++k) {
+            auto tap = ggml_ext_cont(runner_ctx, ggml_ext_slice(runner_ctx, x, 2, k, k + T));
+            taps.push_back(ggml_reshape_4d(ctx, tap, W * H, T, 1, IC));
+        }
+        auto stacked = ggml_ext_vec_concat(runner_ctx, taps, 2);                // [W * H, T, KT, IC]
+        packed       = ggml_cont(ctx, ggml_permute(ctx, stacked, 0, 3, 1, 2));  // [W * H, KT, IC, T]
+        packed       = ggml_reshape_4d(ctx, packed, W, H, KT * IC, T);
+    }
+    auto packed_weight = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], KT * IC, OC);
+    auto result        = ggml_ext_conv_2d(runner_ctx, packed, packed_weight, b, s0, s1, p0, p1, d0, d1);  // [OW, OH, OC, T]
+    return ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));
+}
+
 ggml_tensor* ggml_ext_full(GGMLRunnerContext* runner_ctx,
                            float value,
                            int64_t ne0,
