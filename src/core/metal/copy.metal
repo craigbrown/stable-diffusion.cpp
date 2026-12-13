@@ -10,7 +10,8 @@ struct SDMetalCopyArgs {
     int64_t nbk, nbp, nbq;
     int64_t dsk, dsp, dsq;
     int32_t nek, nep;
-    int32_t pad[2];
+    float scale;
+    int32_t pad;
 };
 
 // ggml's kernel_cpy gives each thread one element and recomputes its 4-D position with 64-bit divisions,
@@ -29,7 +30,7 @@ kernel void sd_copy_linear(
     for (int j = 0; j < 4; ++j) {
         const int64_t i = base + j * int64_t(ntg);
         if (i < args.ne[0]) {
-            d[i] = T1(s[i]);
+            d[i] = T1(float(s[i]) * args.scale);
         }
     }
 }
@@ -52,7 +53,7 @@ kernel void sd_copy_rows(
     const uint i3      = tgpig.z / uint(args.ne[2]);
     device const T0* s = (device const T0*)(src + i1 * args.nb[1] + i2 * args.nb[2] + i3 * args.nb[3]);
     device T1* d       = (device T1*)dst + ((int64_t(i3) * args.ne[2] + i2) * args.ne[1] + i1) * args.ne[0];
-    d[i0]              = T1(s[i0]);
+    d[i0]              = T1(float(s[i0]) * args.scale);
 }
 
 // Permuted copies: 32 x 32 tiles staged through threadgroup memory, read along the source's dim k and written
@@ -86,7 +87,7 @@ kernel void sd_copy_transpose(
         const int64_t i0 = x0 + tx;
         const int64_t ik = y0 + ty + r;
         if (i0 < args.ne[0] && ik < args.nek) {
-            d[i0 + ik * args.dsk] = T1(tile[tx * 33 + ty + r]);
+            d[i0 + ik * args.dsk] = T1(float(tile[tx * 33 + ty + r]) * args.scale);
         }
     }
 }

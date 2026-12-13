@@ -1,3 +1,4 @@
+#include "common.h"
 #include "copy_source.h"
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
@@ -8,10 +9,16 @@
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 namespace sd_metal_copy {
+
+    using sd_metal::bind_tensor;
+    using sd_metal::fusion_disabled;
+    using sd_metal::op_param_f32;
+    using sd_metal::overlaps;
 
     struct SDMetalCopyArgs {
         int64_t ne[4];
@@ -19,7 +26,8 @@ namespace sd_metal_copy {
         int64_t nbk, nbp, nbq;
         int64_t dsk, dsp, dsq;
         int32_t nek, nep;
-        int32_t pad[2];
+        float scale;
+        int32_t pad;
     };
     static_assert(sizeof(SDMetalCopyArgs) == 128, "copy argument layout mismatch");
 
@@ -43,7 +51,11 @@ namespace sd_metal_copy {
     };
 
     struct Execution {
-        ggml_tensor* node;
+        const ggml_ext_execution_context* context;
+        const ggml_tensor* src;
+        const ggml_tensor* dst;
+        float scale;
+        bool fused;
         Kernels* kernels;
     };
 
@@ -69,10 +81,9 @@ namespace sd_metal_copy {
         return src->nb[0] == ggml_type_size(src->type) && src->ne[0] >= 32 ? ROWS : TRANSPOSE;
     }
 
-    static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
-        const auto* src = node->src[0];
-        if (!src || !float_type(src->type) || !float_type(node->type) || !ggml_is_contiguous(node) ||
-            ggml_nelements(src) != ggml_nelements(node))
+    static bool supports_pair(const ggml_tensor* src, const ggml_tensor* dst) {
+        if (!src || !dst || !float_type(src->type) || !float_type(dst->type) || !ggml_is_contiguous(dst) ||
+            ggml_nelements(src) != ggml_nelements(dst))
             return false;
         for (int d = 0; d < 4; ++d)
             if (src->nb[d] % ggml_type_size(src->type))
@@ -93,6 +104,54 @@ namespace sd_metal_copy {
         }
     }
 
+    static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        return supports_pair(node->src[0], node);
+    }
+
+    // Matches [SCALE, CPY] and [CONT, SCALE, CPY] so strided scaled casts (e.g. V 1/128 -> F16) run in one pass.
+    static int match_scale_cpy(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+        if (fusion_disabled())
+            return 0;
+        auto* g     = const_cast<ggml_cgraph*>(graph);
+        const int n = ggml_graph_n_nodes(g);
+        if (first + 1 >= n)
+            return 0;
+        int pos = first;
+        const auto* n0    = ggml_graph_node(g, pos);
+        const ggml_tensor* src = nullptr;
+        const ggml_tensor* scale_in = nullptr;
+        if (n0->op == GGML_OP_CONT && !n0->view_src) {
+            src      = n0->src[0];
+            scale_in = n0;
+            ++pos;
+            if (pos + 1 >= n)
+                return 0;
+        } else {
+            src      = n0->src[0];
+            scale_in = src;
+        }
+        const auto* scale = ggml_graph_node(g, pos);
+        const auto* cpy   = ggml_graph_node(g, pos + 1);
+        if (scale->op != GGML_OP_SCALE || scale->src[0] != scale_in || scale->type != GGML_TYPE_F32 ||
+            op_param_f32(scale, 1) != 0.0f)
+            return 0;
+        if (scale->view_src && (n0->op != GGML_OP_CONT || scale->view_src != n0 || scale->view_offs != 0))
+            return 0;
+        if (cpy->op != GGML_OP_CPY || cpy->src[0] != scale || cpy->view_src || !ggml_are_same_shape(scale, cpy))
+            return 0;
+        if (!src || src->type != GGML_TYPE_F32 || !ggml_are_same_shape(src, scale))
+            return 0;
+        if (ggml_nelements(cpy) < min_elements || !supports_pair(src, cpy))
+            return 0;
+        if (kind_of(src) == TRANSPOSE) {
+            int k, p, q;
+            transpose_dims(src, k, p, q);
+            if (src->ne[0] < 16 || src->ne[k] < 16)
+                return 0;
+        }
+        return (pos + 2) - first;
+    }
+
     // Small copies stay on ggml's kernel, since each extension kernel splits the native graph around it, and so
     // do narrow transposes, where a 32 x 32 tile leaves most of each SIMD group idle.
     static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
@@ -106,23 +165,30 @@ namespace sd_metal_copy {
         return src->ne[0] >= 16 && src->ne[k] >= 16;
     }
 
-    static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result) {
-        auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-        if (!buffer || !tensor->data)
-            return false;
-        const size_t offset = uintptr_t(tensor->data) - uintptr_t(ggml_backend_buffer_get_base(buffer));
-        return kernels->buffer(buffer, offset, ggml_nbytes(tensor), &result);
+    static ggml_status prepare_scale_cpy(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void*) {
+        const auto* dst = nodes[count - 1];
+        *bytes          = dst->data || dst->view_src ? ggml_nbytes(dst) : 0;
+        return GGML_STATUS_SUCCESS;
     }
 
     static ggml_status encode(void* command_buffer, void* user_data) {
         auto& e          = *static_cast<Execution*>(user_data);
-        const auto* node = e.node;
-        const auto* src  = node->src[0];
+        const auto* src  = e.src;
+        const auto* node = e.dst;
         ggml_ext_metal_buffer bsrc, bdst;
-        if (!bind_tensor(e.kernels, src, bsrc) || !bind_tensor(e.kernels, node, bdst))
+        if (!bind_tensor(e.kernels->buffer, src, bsrc) || !bind_tensor(e.kernels->buffer, node, bdst))
             return GGML_STATUS_FAILED;
 
+        const size_t dst_bytes     = ggml_nbytes(node);
+        const bool alias           = e.fused && overlaps(bsrc, ggml_nbytes(src), bdst, dst_bytes);
+        ggml_ext_metal_buffer bout = bdst;
+        if (alias) {
+            if (!e.context || !e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &bout))
+                return GGML_STATUS_FAILED;
+        }
+
         SDMetalCopyArgs args = {};
+        args.scale           = e.scale;
         for (int d = 0; d < 4; ++d) {
             args.ne[d] = src->ne[d];
             args.nb[d] = int64_t(src->nb[d]);
@@ -133,7 +199,7 @@ namespace sd_metal_copy {
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:(id<MTLBuffer>)bsrc.buffer offset:bsrc.offset atIndex:1];
-        [encoder setBuffer:(id<MTLBuffer>)bdst.buffer offset:bdst.offset atIndex:2];
+        [encoder setBuffer:(id<MTLBuffer>)bout.buffer offset:bout.offset atIndex:2];
         const NSUInteger max_threads = pipeline.maxTotalThreadsPerThreadgroup;
         if (kind == LINEAR) {
             args.ne[0]               = ggml_nelements(src);
@@ -164,11 +230,26 @@ namespace sd_metal_copy {
                     threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         }
         [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)bout.buffer sourceOffset:bout.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset
+                            size:dst_bytes];
+            [blit endEncoding];
+        }
         return GGML_STATUS_SUCCESS;
     }
 
-    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
-        Execution e = {nodes[0], static_cast<Kernels*>(user_data)};
+    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int count, void*, void* user_data) {
+        const ggml_tensor* src = nodes[0]->src[0];
+        const ggml_tensor* dst = nodes[count - 1];
+        float scale            = 1.0f;
+        if (count == 2) {
+            scale = op_param_f32(nodes[0], 0);
+        } else if (count == 3) {
+            scale = op_param_f32(nodes[1], 0);
+        }
+        Execution e = {context, src, dst, scale, count > 1, static_cast<Kernels*>(user_data)};
         return e.kernels->submit(context->backend, encode, &e);
     }
 
@@ -230,6 +311,18 @@ void sd_ggml_register_metal_copy(ggml_backend_dev_t device) {
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         desc.name = "sd.cpy.metal.v1";
         desc.op   = GGML_OP_CPY;
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name      = "sd.scale_cpy.metal.v1";
+        desc.op        = GGML_OP_SCALE;
+        desc.priority  = 200;
+        desc.supports  = nullptr;
+        desc.preferred = nullptr;
+        desc.match     = match_scale_cpy;
+        desc.prepare   = prepare_scale_cpy;
+        desc.destroy   = [](void*, void*) {};
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name = "sd.cont_scale_cpy.metal.v1";
+        desc.op   = GGML_OP_CONT;
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));
