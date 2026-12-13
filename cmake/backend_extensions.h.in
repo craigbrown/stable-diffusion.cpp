@@ -10,6 +10,7 @@ void sd_ggml_register_metal_rope(ggml_backend_dev_t device);
 void sd_ggml_register_metal_flash_attn(ggml_backend_dev_t device);
 void sd_ggml_register_metal_gemm(ggml_backend_dev_t device);
 void sd_ggml_register_metal_modulate(ggml_backend_dev_t device);
+void sd_ggml_register_metal_sol_attn(ggml_backend_dev_t device);
 
 void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device);
 void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device);

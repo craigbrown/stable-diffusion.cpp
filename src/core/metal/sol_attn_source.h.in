@@ -1,0 +1,5 @@
+#pragma once
+
+static const char sd_metal_sol_attn_mpp_source[] = R"SD_METAL_SOL(
+@SD_METAL_SOL_ATTN_MPP_SOURCE@
+)SD_METAL_SOL";
