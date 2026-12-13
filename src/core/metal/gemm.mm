@@ -59,10 +59,13 @@ namespace sd_metal_gemm {
         id<MTLComputePipelineState> cast_f16      = nil;
         id<MTLComputePipelineState> cast_bf16     = nil;
         id<MTLComputePipelineState> gemm_f16_f32  = nil;
+        id<MTLComputePipelineState> gemm_bf16_f32 = nil;
         id<MTLComputePipelineState> lora_add_bf16 = nil;
         id<MTLComputePipelineState> lora_add_f16  = nil;
         bool supports_q4_k                        = false;
         bool supports_f16                         = false;
+        bool supports_f16_f16                     = false;
+        bool supports_bf16                        = false;
         bool supports_lora_bf16                   = false;
         bool supports_lora_f16                    = false;
         ggml_ext_metal_buffer_fn buffer           = nullptr;
@@ -73,6 +76,7 @@ namespace sd_metal_gemm {
             [cast_f16 release];
             [cast_bf16 release];
             [gemm_f16_f32 release];
+            [gemm_bf16_f32 release];
             [lora_add_bf16 release];
             [lora_add_f16 release];
         }
@@ -100,37 +104,58 @@ namespace sd_metal_gemm {
     static bool supports_gemm_node(const ggml_tensor* op, const Kernels* kernels) {
         if (!op || op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op))
             return false;
-        const enum ggml_prec src1_prec = ggml_prec_get_src(op, 1);
-        if (src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16)
-            return false;
         const auto* w = op->src[0];
         const auto* x = op->src[1];
-        if (!w || !x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || !ggml_is_contiguous(x))
+        if (!w || !x || !ggml_is_contiguous(w) || !ggml_is_contiguous(x))
             return false;
-        if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_F16)
+        const bool is_q4   = w->type == GGML_TYPE_Q4_K;
+        const bool is_f16  = w->type == GGML_TYPE_F16;
+        const bool is_bf16 = w->type == GGML_TYPE_BF16;
+        if (!is_q4 && !is_f16 && !is_bf16)
             return false;
-        if (kernels && ((w->type == GGML_TYPE_Q4_K && !kernels->supports_q4_k) ||
-                        (w->type == GGML_TYPE_F16 && !kernels->supports_f16)))
+        const bool x_f16 = x->type == GGML_TYPE_F16;
+        if (x->type != GGML_TYPE_F32 && !(is_f16 && x_f16))
             return false;
-        if (!is_aligned_view(x, 16) || !is_aligned_view(op, sizeof(float)))
+        const enum ggml_prec src1_prec = ggml_prec_get_src(op, 1);
+        if (src1_prec == GGML_PREC_F32)
             return false;
-        if (w->type == GGML_TYPE_F16 && !is_aligned_view(w, sizeof(ggml_fp16_t)))
+        if (!is_bf16 && src1_prec == GGML_PREC_BF16)
             return false;
-        if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1)
+        if (kernels) {
+            if (is_q4 && !kernels->supports_q4_k)
+                return false;
+            if (is_f16 && !x_f16 && !kernels->supports_f16)
+                return false;
+            if (is_f16 && x_f16 && !kernels->supports_f16_f16)
+                return false;
+            if (is_bf16 && !kernels->supports_bf16)
+                return false;
+        }
+        if (!is_aligned_view(op, sizeof(float)))
+            return false;
+        if (!is_aligned_view(x, x_f16 ? sizeof(ggml_fp16_t) : 16))
+            return false;
+        if ((is_f16 || is_bf16) && !is_aligned_view(w, 2))
+            return false;
+        if (w->ne[2] != 1 || w->ne[3] != 1)
+            return false;
+        // Only flatten batched outer dims when activations are already F16; flattening F32 activations
+        // with small per-plane ne[1] (e.g. [K, 1, 256, 1]) would replace native F32 mul_mv with F16/BF16.
+        if (!x_f16 && (x->ne[2] != 1 || x->ne[3] != 1))
             return false;
         const int64_t K = w->ne[0];
         const int64_t M = w->ne[1];
-        const int64_t N = x->ne[1];
+        const int64_t N = x->ne[1] * x->ne[2] * x->ne[3];
         if (K != x->ne[0] || K < 32 || M > INT_MAX || N > INT_MAX || K > INT_MAX)
             return false;
-        if (w->type == GGML_TYPE_Q4_K && K % 256 != 0)
+        if (is_q4 && K % 256 != 0)
             return false;
-        if (w->type == GGML_TYPE_F16 && K % 16 != 0)
+        if ((is_f16 || is_bf16) && K % 16 != 0)
             return false;
-        if ((N * K) % 4 != 0)
+        if (!x_f16 && (N * K) % 4 != 0)
             return false;
-        const size_t w_scratch = w->type == GGML_TYPE_Q4_K ? align256(size_t(M) * size_t(K) * sizeof(ggml_fp16_t)) : 0;
-        const size_t x_scratch = align256(size_t(N) * size_t(K) * sizeof(ggml_fp16_t));
+        const size_t w_scratch = is_q4 ? align256(size_t(M) * size_t(K) * 2) : 0;
+        const size_t x_scratch = x_f16 ? 0 : align256(size_t(N) * size_t(K) * 2);
         if (w_scratch + x_scratch > max_scratch_bytes)
             return false;
         return true;
@@ -140,15 +165,15 @@ namespace sd_metal_gemm {
         return supports_gemm_node(node, static_cast<const Kernels*>(user_data));
     }
 
-    // Dequant-once + MPP 64x64 F16 GEMM beats ggml's inline-dequant 64x32 kernel on large token counts.
+    // Dequant-once + MPP 64x64 GEMM beats ggml's 64x32 kernel on large token counts.
     static bool preferred_gemm(ggml_backend_dev_t, const ggml_tensor* node, void* user_data) {
         if (!supports_gemm_node(node, static_cast<const Kernels*>(user_data)))
             return false;
         const int64_t M = node->src[0]->ne[1];
-        const int64_t N = node->src[1]->ne[1];
+        const int64_t N = node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3];
         if (M < 64)
             return false;
-        return node->src[0]->type == GGML_TYPE_Q4_K ? N >= 256 : N >= 512;
+        return node->src[0]->type == GGML_TYPE_F16 ? N >= 512 : N >= 256;
     }
 
     static int match_gemm_scale(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* user_data) {
@@ -284,8 +309,9 @@ namespace sd_metal_gemm {
         const auto* mm       = nodes[0];
         const auto* w        = mm->src[0];
         const auto* x        = mm->src[1];
-        const size_t w_bytes = w->type == GGML_TYPE_Q4_K ? align256(size_t(w->ne[1]) * size_t(w->ne[0]) * sizeof(ggml_fp16_t)) : 0;
-        const size_t x_bytes = align256(size_t(x->ne[1]) * size_t(x->ne[0]) * sizeof(ggml_fp16_t));
+        const int64_t N      = x->ne[1] * x->ne[2] * x->ne[3];
+        const size_t w_bytes = w->type == GGML_TYPE_Q4_K ? align256(size_t(w->ne[1]) * size_t(w->ne[0]) * 2) : 0;
+        const size_t x_bytes = x->type == GGML_TYPE_F16 ? 0 : align256(size_t(N) * size_t(x->ne[0]) * 2);
         *bytes               = w_bytes + x_bytes;
         return GGML_STATUS_SUCCESS;
     }
@@ -297,35 +323,41 @@ namespace sd_metal_gemm {
     }
 
     static ggml_status encode_gemm(void* command_buffer, void* user_data) {
-        auto& e          = *static_cast<Execution*>(user_data);
-        auto* kernels    = e.kernels;
-        const auto* mm   = e.nodes[0];
-        const auto* dst  = e.nodes[e.count - 1];
-        const auto* w    = mm->src[0];
-        const auto* x    = mm->src[1];
-        const int64_t K  = w->ne[0];
-        const int64_t M  = w->ne[1];
-        const int64_t N  = x->ne[1];
-        const bool is_q4 = w->type == GGML_TYPE_Q4_K;
+        auto& e            = *static_cast<Execution*>(user_data);
+        auto* kernels      = e.kernels;
+        const auto* mm     = e.nodes[0];
+        const auto* dst    = e.nodes[e.count - 1];
+        const auto* w      = mm->src[0];
+        const auto* x      = mm->src[1];
+        const int64_t K    = w->ne[0];
+        const int64_t M    = w->ne[1];
+        const int64_t N    = x->ne[1] * x->ne[2] * x->ne[3];
+        const bool is_q4   = w->type == GGML_TYPE_Q4_K;
+        const bool is_bf16 = w->type == GGML_TYPE_BF16;
+        const bool x_f16   = x->type == GGML_TYPE_F16;
 
         ggml_ext_metal_buffer bw, bx, bdst, bw16, bx16;
         if (!bind_tensor(kernels->buffer, w, bw) || !bind_tensor(kernels->buffer, x, bx) || !bind_tensor(kernels->buffer, dst, bdst))
             return GGML_STATUS_FAILED;
-        if (!e.context->workspace)
+        if ((is_q4 || !x_f16) && !e.context->workspace)
             return GGML_STATUS_FAILED;
 
         size_t ws_off = 0;
         if (is_q4) {
-            const size_t w_bytes = align256(size_t(M) * size_t(K) * sizeof(ggml_fp16_t));
+            const size_t w_bytes = align256(size_t(M) * size_t(K) * 2);
             if (!kernels->buffer(e.context->workspace, ws_off, w_bytes, &bw16))
                 return GGML_STATUS_FAILED;
             ws_off += w_bytes;
         } else {
             bw16 = bw;
         }
-        const size_t x_bytes = align256(size_t(N) * size_t(K) * sizeof(ggml_fp16_t));
-        if (!kernels->buffer(e.context->workspace, ws_off, x_bytes, &bx16))
-            return GGML_STATUS_FAILED;
+        if (!x_f16) {
+            const size_t x_bytes = align256(size_t(N) * size_t(K) * 2);
+            if (!kernels->buffer(e.context->workspace, ws_off, x_bytes, &bx16))
+                return GGML_STATUS_FAILED;
+        } else {
+            bx16 = bx;
+        }
 
         const float out_scale = e.count == 2 ? op_param_f32(e.nodes[1], 0) : 1.0f;
 
@@ -342,16 +374,18 @@ namespace sd_metal_gemm {
                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
 
-        CastParams cp = {uint64_t(N * K / 4), 1.0f};
-        [encoder setComputePipelineState:kernels->cast_f16];
-        [encoder setBytes:&cp length:sizeof(cp) atIndex:0];
-        [encoder setBuffer:(id<MTLBuffer>)bx.buffer offset:bx.offset atIndex:1];
-        [encoder setBuffer:(id<MTLBuffer>)bx16.buffer offset:bx16.offset atIndex:2];
-        [encoder dispatchThreads:MTLSizeMake(size_t(cp.count4), 1, 1)
-           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (!x_f16) {
+            CastParams cp = {uint64_t(N * K / 4), 1.0f};
+            [encoder setComputePipelineState:is_bf16 ? kernels->cast_bf16 : kernels->cast_f16];
+            [encoder setBytes:&cp length:sizeof(cp) atIndex:0];
+            [encoder setBuffer:(id<MTLBuffer>)bx.buffer offset:bx.offset atIndex:1];
+            [encoder setBuffer:(id<MTLBuffer>)bx16.buffer offset:bx16.offset atIndex:2];
+            [encoder dispatchThreads:MTLSizeMake(size_t(cp.count4), 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         GemmParams gp = {int32_t(M), int32_t(N), int32_t(K), out_scale};
-        [encoder setComputePipelineState:kernels->gemm_f16_f32];
+        [encoder setComputePipelineState:is_bf16 ? kernels->gemm_bf16_f32 : kernels->gemm_f16_f32];
         [encoder setBytes:&gp length:sizeof(gp) atIndex:0];
         [encoder setBuffer:(id<MTLBuffer>)bw16.buffer offset:bw16.offset atIndex:1];
         [encoder setBuffer:(id<MTLBuffer>)bx16.buffer offset:bx16.offset atIndex:2];
@@ -473,6 +507,7 @@ void sd_ggml_register_metal_gemm(ggml_backend_dev_t device) {
             kernels->cast_f16      = pipeline(@"sd_cast_f32_f16_scale");
             kernels->cast_bf16     = pipeline(@"sd_cast_f32_bf16");
             kernels->gemm_f16_f32  = pipeline(@"sd_gemm_f16_f32_64x64");
+            kernels->gemm_bf16_f32 = pipeline(@"sd_gemm_bf16_f32_64x64");
             kernels->lora_add_bf16 = pipeline(@"sd_lora_up_add_bf16");
             kernels->lora_add_f16  = pipeline(@"sd_lora_up_add_f16");
             [library release];
@@ -484,15 +519,18 @@ void sd_ggml_register_metal_gemm(ggml_backend_dev_t device) {
             const bool cast_f16_ok  = ok_threads(kernels->cast_f16, 256, false);
             const bool cast_bf16_ok = ok_threads(kernels->cast_bf16, 256, false);
             const bool deq_ok       = ok_threads(kernels->deq_q4_k, 256, false);
-            const bool gemm_ok      = ok_threads(kernels->gemm_f16_f32, 128, true);
+            const bool gemm_f16_ok  = ok_threads(kernels->gemm_f16_f32, 128, true);
+            const bool gemm_bf16_ok = ok_threads(kernels->gemm_bf16_f32, 128, true);
 
-            kernels->supports_f16       = cast_f16_ok && gemm_ok;
-            kernels->supports_q4_k      = deq_ok && cast_f16_ok && gemm_ok;
+            kernels->supports_f16       = cast_f16_ok && gemm_f16_ok;
+            kernels->supports_f16_f16   = gemm_f16_ok;
+            kernels->supports_bf16      = cast_bf16_ok && gemm_bf16_ok;
+            kernels->supports_q4_k      = deq_ok && cast_f16_ok && gemm_f16_ok;
             kernels->supports_lora_f16  = cast_f16_ok && ok_threads(kernels->lora_add_f16, 128, true);
             kernels->supports_lora_bf16 = cast_bf16_ok && ok_threads(kernels->lora_add_bf16, 128, true);
 
-            if (!kernels->supports_f16 && !kernels->supports_q4_k &&
-                !kernels->supports_lora_f16 && !kernels->supports_lora_bf16) {
+            if (!kernels->supports_f16 && !kernels->supports_f16_f16 && !kernels->supports_bf16 &&
+                !kernels->supports_q4_k && !kernels->supports_lora_f16 && !kernels->supports_lora_bf16) {
                 NSLog(@"sd.cpp Metal GEMM MPP pipeline unavailable: %@", error);
                 return;
             }
@@ -502,7 +540,7 @@ void sd_ggml_register_metal_gemm(ggml_backend_dev_t device) {
             desc.destroy              = [](void*, void*) {};
             desc.user_data            = kernels.get();
 
-            if (kernels->supports_f16 || kernels->supports_q4_k) {
+            if (kernels->supports_f16 || kernels->supports_f16_f16 || kernels->supports_bf16 || kernels->supports_q4_k) {
                 desc.name      = "sd.mul_mat.metal.mpp.v1";
                 desc.op        = GGML_OP_MUL_MAT;
                 desc.priority  = 100;

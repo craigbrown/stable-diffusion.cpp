@@ -96,12 +96,13 @@ struct GemmParams {
     float out_scale;
 };
 
-// Metal 4 MPP matmul2d: Y[N, M] (F32) = X[N, K] (F16) * W^T[K, M] (F16) * out_scale
+// Metal 4 MPP matmul2d: Y[N, M] (F32) = X[N, K] (T) * W^T[K, M] (T) * out_scale
 // Tile 64x64 with 4 simdgroups (128 threads).
-kernel void sd_gemm_f16_f32_64x64(
+template <typename T>
+kernel void sd_gemm_mpp_64x64(
     constant GemmParams& p [[buffer(0)]],
-    device half* W [[buffer(1)]],
-    device half* X [[buffer(2)]],
+    device T* W [[buffer(1)]],
+    device T* X [[buffer(2)]],
     device float* Y [[buffer(3)]],
     uint2 tgpig [[threadgroup_position_in_grid]])
 {
@@ -133,6 +134,11 @@ kernel void sd_gemm_f16_f32_64x64(
     auto tY = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, p.M}));
     acc.store(tY);
 }
+
+template [[host_name("sd_gemm_f16_f32_64x64")]] kernel void sd_gemm_mpp_64x64<half>(
+    constant GemmParams&, device half*, device half*, device float*, uint2);
+template [[host_name("sd_gemm_bf16_f32_64x64")]] kernel void sd_gemm_mpp_64x64<bfloat>(
+    constant GemmParams&, device bfloat*, device bfloat*, device float*, uint2);
 
 // Fused LoRA-up residual add (+ optional output scale):
 // Y[N, M] = (base[N, M] + delta_scale * (H[N, K] * W^T[K, M])) * out_scale
