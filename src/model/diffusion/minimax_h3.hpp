@@ -372,13 +372,13 @@ namespace MiniMaxH3 {
                 chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
             }
             if (chunk_size == sequence) {
-                ggml_tensor* projected = nullptr;
+                std::vector<ggml_tensor*> prepared;
+                prepared.reserve(inputs.size());
                 for (size_t i = 0; i < inputs.size(); ++i) {
-                    auto input = prepare_input ? prepare_input(inputs[i], i) : inputs[i];
-                    auto part  = project_packed_qkv(ctx, input);
-                    projected  = projected == nullptr ? part : ggml_concat(ctx->ggml_ctx, projected, part, 1);
+                    prepared.push_back(prepare_input ? prepare_input(inputs[i], i) : inputs[i]);
                 }
-                return split_qkv(ctx, projected);
+                auto all_inputs = prepared.size() == 1 ? prepared[0] : ggml_ext_vec_concat(ctx, prepared, 1);
+                return split_qkv(ctx, project_packed_qkv(ctx, all_inputs));
             }
 
             // Split Q/K/V before concatenating tokens to avoid materializing the full packed QKV.
@@ -721,22 +721,30 @@ namespace MiniMaxH3 {
                 }
                 return ggml_ext_vec_concat(ctx, tiles, 1);
             }
-            auto qkv      = attn->project_qkv(ctx, inputs, prepare_input);
-            auto attended = attn->attend(ctx, qkv, pe, exact_prefix);
-            std::vector<ggml_tensor*> projections;
-            for (const auto& segment : segments) {
-                auto part = ggml_ext_slice(ctx, attended, 1, segment.start, segment.end, false);
-                projections.push_back(attn->project_output(ctx, part));
-            }
-            ggml_tensor* output = nullptr;
+            auto qkv           = attn->project_qkv(ctx, inputs, prepare_input);
+            auto attended      = attn->attend(ctx, qkv, pe, exact_prefix);
+            auto projected_all = attn->project_output(ctx, attended);
+            std::vector<ggml_tensor*> residuals;
+            std::vector<ggml_tensor*> mlp_inputs;
+            residuals.reserve(segments.size());
+            mlp_inputs.reserve(segments.size());
             for (size_t i = 0; i < segments.size(); ++i) {
-                auto residual = ggml_add(ctx->ggml_ctx, inputs[i],
-                                         ggml_mul(ctx->ggml_ctx, projections[i], rows[i][2]));
-                auto h        = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
-                h             = ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), rows[i][5]));
-                output        = output == nullptr ? h : ggml_concat(ctx->ggml_ctx, output, h, 1);
+                const auto& segment = segments[i];
+                auto proj_i         = segments.size() == 1 ? projected_all : ggml_ext_slice(ctx, projected_all, 1, segment.start, segment.end, false);
+                auto residual       = ggml_add(ctx->ggml_ctx, inputs[i], ggml_mul(ctx->ggml_ctx, proj_i, rows[i][2]));
+                residuals.push_back(residual);
+                mlp_inputs.push_back(modulate(norm2->forward(ctx, residual), rows[i], 3, 4));
             }
-            return output;
+            auto mlp_in  = mlp_inputs.size() == 1 ? mlp_inputs[0] : ggml_ext_vec_concat(ctx, mlp_inputs, 1);
+            auto mlp_out = mlp->forward(ctx, mlp_in);
+            std::vector<ggml_tensor*> outputs;
+            outputs.reserve(segments.size());
+            for (size_t i = 0; i < segments.size(); ++i) {
+                const auto& segment = segments[i];
+                auto mlp_i          = segments.size() == 1 ? mlp_out : ggml_ext_slice(ctx, mlp_out, 1, segment.start, segment.end, false);
+                outputs.push_back(ggml_add(ctx->ggml_ctx, residuals[i], ggml_mul(ctx->ggml_ctx, mlp_i, rows[i][5])));
+            }
+            return outputs.size() == 1 ? outputs[0] : ggml_ext_vec_concat(ctx, outputs, 1);
         }
     };
 
