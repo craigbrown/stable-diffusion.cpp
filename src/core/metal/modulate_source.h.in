@@ -1,0 +1,5 @@
+#pragma once
+
+static const char* const sd_metal_modulate_source = R"SD_METAL_MOD(
+@SD_METAL_MODULATE_SOURCE@
+)SD_METAL_MOD";

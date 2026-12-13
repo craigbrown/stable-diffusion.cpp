@@ -152,9 +152,17 @@ ggml_tensor* ggml_ext_modulate(GGMLRunnerContext* runner_ctx,
 #ifndef SD_USE_UPSTREAM_GGML
     if (x->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && (!shift || shift->type == GGML_TYPE_F32) &&
         (sd_backend_is_cpu(runner_ctx->backend) || sd_backend_is(runner_ctx->backend, "CUDA") ||
-         sd_backend_is(runner_ctx->backend, "ROCm") || sd_backend_is(runner_ctx->backend, "MUSA") || sd_backend_is(runner_ctx->backend, "Vulkan"))) {
+         sd_backend_is(runner_ctx->backend, "ROCm") || sd_backend_is(runner_ctx->backend, "MUSA") ||
+         sd_backend_is(runner_ctx->backend, "Vulkan") || sd_backend_is(runner_ctx->backend, "MTL"))) {
+        const bool is_metal = sd_backend_is(runner_ctx->backend, "MTL");
+        if (is_metal) {
+            sd_ggml_register_extensions(runner_ctx->backend);
+        }
         ggml_tensor* inputs[] = {x, scale, shift};
-        return ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_modulate_op(), inputs, shift ? 3 : 2, nullptr);
+        auto* op              = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_modulate_op(), inputs, shift ? 3 : 2, nullptr);
+        if (!is_metal || ggml_backend_supports_op(runner_ctx->backend, op)) {
+            return op;
+        }
     }
 #endif
     // Preserve separate multiply/add nodes for rounding and backend fusion matching.
