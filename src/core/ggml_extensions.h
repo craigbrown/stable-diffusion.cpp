@@ -234,6 +234,10 @@ ggml_ext_op_t sd_ggml_spark_attn_op();
 
 bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params);
 
+using sd_ggml_metal_lora_fuse_fn = bool (*)(ggml_backend_dev_t, const ggml_tensor*);
+void sd_ggml_set_metal_lora_fuse_predicate(sd_ggml_metal_lora_fuse_fn fn);
+bool sd_ggml_metal_can_fuse_lora_add(ggml_backend_t backend, const ggml_tensor* lora_up);
+
 #endif
 
 #endif

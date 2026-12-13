@@ -825,6 +825,20 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     sd_cpu::register_extensions(device);
 }
 
+static sd_ggml_metal_lora_fuse_fn g_metal_lora_fuse_fn = nullptr;
+
+void sd_ggml_set_metal_lora_fuse_predicate(sd_ggml_metal_lora_fuse_fn fn) {
+    g_metal_lora_fuse_fn = fn;
+}
+
+bool sd_ggml_metal_can_fuse_lora_add(ggml_backend_t backend, const ggml_tensor* lora_up) {
+    if (!backend || !lora_up) {
+        return false;
+    }
+    sd_ggml_register_extensions(backend);
+    return g_metal_lora_fuse_fn != nullptr && g_metal_lora_fuse_fn(ggml_backend_get_device(backend), lora_up);
+}
+
 #else
 void sd_ggml_register_extensions(ggml_backend_t) {}
 #endif

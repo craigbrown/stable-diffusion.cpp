@@ -960,7 +960,8 @@ struct LoraModel : public GGMLRunner {
             const bool fuse_scale = !is_conv2d && !lora_mid && !out_diff &&
                                     lx->op == GGML_OP_MUL_MAT && lx->type == GGML_TYPE_F32 &&
                                     lx->ne[0] == model_weight->ne[1] && ggml_is_contiguous(lx) &&
-                                    sd_backend_is(runner_ctx->backend, "CUDA");
+                                    (sd_backend_is(runner_ctx->backend, "CUDA") ||
+                                     (scale_value != 1.0f && sd_ggml_metal_can_fuse_lora_add(runner_ctx->backend, lx)));
 #else
             const bool fuse_scale = false;
 #endif
@@ -1176,13 +1177,25 @@ protected:
         if (out->op == GGML_OP_SCALE && out_diff->op == GGML_OP_SCALE && !out->view_src && !out_diff->view_src &&
             scale_of(out) == scale_of(out_diff) && scale_of(out).second == 0.f && is_power_of_2(scale_of(out).first) &&
             ggml_are_same_shape(out->src[0], out_diff->src[0])) {
-            auto sum = ggml_add_inplace(ctx, out->src[0], out_diff->src[0]);
+#ifndef SD_USE_UPSTREAM_GGML
+            const bool fuse_lora_add = sd_ggml_metal_can_fuse_lora_add(runner_ctx->backend, out_diff->src[0]);
+#else
+            const bool fuse_lora_add = false;
+#endif
+            auto sum = fuse_lora_add ? ggml_add(ctx, out->src[0], out_diff->src[0])
+                                     : ggml_add_inplace(ctx, out->src[0], out_diff->src[0]);
             return ggml_ext_scale(runner_ctx, sum, scale_of(out).first);
         }
         if (out_diff->op == GGML_OP_SCALE && !out_diff->view_src && out_diff->src[0]->op == GGML_OP_MUL_MAT &&
             out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_are_same_shape(out, out_diff)) {
             return ggml_add(ctx, out, out_diff);
         }
+#ifndef SD_USE_UPSTREAM_GGML
+        if (sd_ggml_metal_can_fuse_lora_add(runner_ctx->backend, out_diff) &&
+            out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_are_same_shape(out, out_diff)) {
+            return ggml_add(ctx, out, out_diff);
+        }
+#endif
         return ggml_add_inplace(ctx, out, out_diff);
     }
 

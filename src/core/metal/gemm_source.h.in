@@ -1,0 +1,5 @@
+#pragma once
+
+static const char* const sd_metal_gemm_mpp_source = R"SD_METAL_GEMM(
+@SD_METAL_GEMM_MPP_SOURCE@
+)SD_METAL_GEMM";
